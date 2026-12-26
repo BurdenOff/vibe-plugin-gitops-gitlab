@@ -24,6 +24,7 @@ import {
   type GitOpsProvider,
   type HealthSnapshot,
   type IssueSummary,
+  type ListPullRequestsOptions,
   type NormalisedRepo,
   type OrgRollup,
   type Pipeline,
@@ -83,6 +84,10 @@ interface GlMr {
   web_url: string;
   labels?: string[];
   merge_status?: string;
+  closed_at?: string | null;
+  source_branch?: string;
+  target_branch?: string;
+  sha?: string | null;
 }
 
 interface GlPipeline {
@@ -98,6 +103,18 @@ interface GlPipeline {
   web_url: string;
   user?: { username: string };
   sha: string;
+}
+
+/**
+ * GitLab reports "opened", "closed", "locked" and "merged". The shared
+ * contract has open, closed and merged; a locked MR is still open.
+ */
+function mapMrState(state: string): PullRequest["state"] {
+  if (state === "merged") return "merged";
+  if (state === "opened" || state === "open" || state === "locked") {
+    return "open";
+  }
+  return "closed";
 }
 
 export class GitLabProvider implements GitOpsProvider {
@@ -228,12 +245,11 @@ export class GitLabProvider implements GitOpsProvider {
   }
 
   private mapMr(m: GlMr): PullRequest {
-    const merged = m.state === "merged";
     return {
       id: String(m.id),
       number: m.iid,
       title: m.title,
-      state: merged ? "merged" : (m.state as "open" | "closed"),
+      state: mapMrState(m.state),
       isDraft: !!m.draft,
       author: m.author?.username ?? "unknown",
       reviewers: (m.reviewers ?? []).map((r) => r.username),
@@ -247,6 +263,10 @@ export class GitLabProvider implements GitOpsProvider {
         : undefined,
       url: m.web_url,
       labels: m.labels ?? [],
+      headBranch: m.source_branch || undefined,
+      headSha: m.sha || undefined,
+      baseBranch: m.target_branch || undefined,
+      closedAt: m.closed_at ?? m.merged_at ?? undefined,
     };
   }
 
@@ -413,7 +433,7 @@ export class GitLabProvider implements GitOpsProvider {
 
   async listPullRequests(
     fqn: string,
-    opts?: { state?: "open" | "closed" | "all"; limit?: number },
+    opts?: ListPullRequestsOptions,
   ): Promise<PullRequest[]> {
     const stateMap: Record<string, string> = {
       open: "opened",
@@ -422,10 +442,18 @@ export class GitLabProvider implements GitOpsProvider {
     };
     const state = stateMap[opts?.state ?? "open"] ?? "opened";
     const limit = Math.max(1, Math.min(opts?.limit ?? 30, 100));
+    const params = new URLSearchParams({
+      state,
+      per_page: String(limit),
+      order_by: "updated_at",
+    });
+    const head = opts?.headBranch;
+    if (head) params.set("source_branch", head);
     const { data } = await this.rest<GlMr[]>(
-      `/projects/${this.projectId(fqn)}/merge_requests?state=${state}&per_page=${limit}&order_by=updated_at`,
+      `/projects/${this.projectId(fqn)}/merge_requests?${params.toString()}`,
     );
-    return data.map((m) => this.mapMr(m));
+    const mrs = data.map((m) => this.mapMr(m));
+    return head ? mrs.filter((m) => m.headBranch === head) : mrs;
   }
 
   async getPullRequest(fqn: string, id: number): Promise<PullRequest> {
